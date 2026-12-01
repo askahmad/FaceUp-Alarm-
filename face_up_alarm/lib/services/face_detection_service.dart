@@ -1,32 +1,48 @@
 // lib/services/face_detection_service.dart
-// FaceUp Alarm - Google ML Kit Face Detection Service
-// 100% On-Device, Offline, Privacy-First Face Verification
+// FaceUp Alarm - Google ML Kit On-Device Face Detection & Liveness Service
 
 import 'dart:io';
-import 'dart:typed_data';
-import 'package:flutter/services.dart';
 import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import '../l10n/app_strings.dart';
+import '../models/alarm_model.dart';
 import '../utils/app_constants.dart';
 
 enum FaceChallengeType {
-  blink, // ایک بار پلک جھپکائیں / Blink Once
-  smile, // مسکرائیں / Smile
+  blink,
+  smile,
 }
 
 enum VerificationState {
-  searchingFace, // Stage 1: Face not found or not centered
-  eyesClosed, // Stage 2: Face found but eyes are closed
-  challenging, // Stage 2: Performing blink or smile challenge
-  holding, // Stage 3: Eyes open, challenge done, holding for 3 seconds
-  verified, // All conditions passed continuously for 3 seconds!
+  searchingFace,
+  eyesClosed,
+  challenging,
+  holding,
+  verified,
+}
+
+enum VerificationFeedback {
+  searching,
+  faceNotFound,
+  alignStraight,
+  improveLighting,
+  eyesClosed,
+  blinkOpenFirst,
+  blinkNow,
+  blinkReopen,
+  smilePrompt,
+  holdSteady,
+  verified,
 }
 
 class VerificationResult {
   final VerificationState state;
+  final VerificationFeedback feedback;
   final String messageUrdu;
   final String messageEng;
   final double holdProgress; // 0.0 to 1.0
+  final double remainingSeconds;
   final bool isVerified;
   final double? leftEyeOpen;
   final double? rightEyeOpen;
@@ -34,21 +50,51 @@ class VerificationResult {
 
   const VerificationResult({
     required this.state,
+    this.feedback = VerificationFeedback.searching,
     required this.messageUrdu,
     required this.messageEng,
     this.holdProgress = 0.0,
+    this.remainingSeconds = 3.0,
     this.isVerified = false,
     this.leftEyeOpen,
     this.rightEyeOpen,
     this.smileProb,
   });
+
+  String localizedMessage(AppStrings strings) {
+    switch (feedback) {
+      case VerificationFeedback.searching:
+        return strings.faceSearching;
+      case VerificationFeedback.faceNotFound:
+        return strings.faceNotFound;
+      case VerificationFeedback.alignStraight:
+        return strings.faceAlignStraight;
+      case VerificationFeedback.improveLighting:
+        return strings.faceImproveLighting;
+      case VerificationFeedback.eyesClosed:
+        return strings.eyesOpenPrompt;
+      case VerificationFeedback.blinkOpenFirst:
+        return strings.challengeBlinkOpenFirst;
+      case VerificationFeedback.blinkNow:
+        return strings.challengeBlinkNow;
+      case VerificationFeedback.blinkReopen:
+        return strings.challengeBlinkReopen;
+      case VerificationFeedback.smilePrompt:
+        return strings.challengeSmilePrompt;
+      case VerificationFeedback.holdSteady:
+        return strings.challengeHoldCountdown(
+          remainingSeconds.toStringAsFixed(1),
+        );
+      case VerificationFeedback.verified:
+        return strings.verificationPassed;
+    }
+  }
 }
 
 class FaceDetectionService {
   FaceDetector? _faceDetector;
   bool _isInitialized = false;
 
-  // Active Challenge (Blink ya Smile)
   FaceChallengeType _activeChallenge = FaceChallengeType.blink;
   FaceChallengeType get activeChallenge => _activeChallenge;
 
@@ -70,6 +116,15 @@ class FaceDetectionService {
     }
   }
 
+  String localizedChallengeLabel(AppStrings strings) {
+    switch (_activeChallenge) {
+      case FaceChallengeType.blink:
+        return strings.challengeBlinkLabel;
+      case FaceChallengeType.smile:
+        return strings.challengeSmileLabel;
+    }
+  }
+
   // Blink detection state machine
   bool _blinkEyesWereOpen = false;
   bool _blinkEyesClosedDetected = false;
@@ -85,10 +140,23 @@ class FaceDetectionService {
 
   bool _isProcessing = false;
   bool get isProcessing => _isProcessing;
+  bool get isChallengePassed => _challengePassed;
 
-  /// Service initialize karo
+  static FaceChallengeType? challengeFromPreference(
+    AlarmChallengePreference? preference,
+  ) {
+    switch (preference) {
+      case AlarmChallengePreference.blink:
+        return FaceChallengeType.blink;
+      case AlarmChallengePreference.smile:
+        return FaceChallengeType.smile;
+      case AlarmChallengePreference.random:
+      case null:
+        return null;
+    }
+  }
+
   void init({FaceChallengeType? challenge}) {
-    // Random challenge select karo ya specified
     _activeChallenge = challenge ??
         (DateTime.now().millisecond % 2 == 0
             ? FaceChallengeType.blink
@@ -97,19 +165,25 @@ class FaceDetectionService {
     resetVerification();
 
     final options = FaceDetectorOptions(
-      enableClassification: true, // Eyes open & smile probability
-      enableLandmarks: true, // Face landmarks
+      enableClassification: true,
+      enableLandmarks: true,
       enableContours: false,
-      enableTracking: true, // Face tracking
+      enableTracking: true,
       minFaceSize: AppConstants.minimumFaceSizeRatio,
-      performanceMode: FaceDetectorMode.fast, // Real-time 30fps stream
+      performanceMode: FaceDetectorMode.fast,
     );
 
     _faceDetector = FaceDetector(options: options);
     _isInitialized = true;
   }
 
-  /// State reset karo
+  /// Initialize state machine only (useful for pure unit testing without ML Kit channel)
+  void initStateOnly({FaceChallengeType? challenge}) {
+    _activeChallenge = challenge ?? FaceChallengeType.blink;
+    resetVerification();
+    _isInitialized = true;
+  }
+
   void resetVerification() {
     _blinkEyesWereOpen = false;
     _blinkEyesClosedDetected = false;
@@ -120,7 +194,6 @@ class FaceDetectionService {
     _holdProgress = 0.0;
   }
 
-  /// Camera Image ko ML Kit InputImage mein convert karke process karo
   Future<VerificationResult> processCameraImage({
     required CameraImage cameraImage,
     required CameraDescription cameraDescription,
@@ -129,8 +202,9 @@ class FaceDetectionService {
     if (!_isInitialized || _faceDetector == null || _isProcessing) {
       return VerificationResult(
         state: VerificationState.searchingFace,
-        messageUrdu: 'چہرہ تلاش کر رہے ہیں',
-        messageEng: 'Searching for face',
+        feedback: VerificationFeedback.searching,
+        messageUrdu: 'چہرہ تلاش کر رہے ہیں...',
+        messageEng: 'Searching for your face...',
         holdProgress: _holdProgress,
       );
     }
@@ -146,175 +220,42 @@ class FaceDetectionService {
 
       if (inputImage == null) {
         _resetHold();
-        return VerificationResult(
+        return const VerificationResult(
           state: VerificationState.searchingFace,
-          messageUrdu: 'چہرہ تلاش کر رہے ہیں',
-          messageEng: 'Aligning camera',
+          feedback: VerificationFeedback.searching,
+          messageUrdu: 'چہرہ تلاش کر رہے ہیں...',
+          messageEng: 'Searching for your face...',
           holdProgress: 0.0,
         );
       }
 
       final List<Face> faces = await _faceDetector!.processImage(inputImage);
 
-      // ============================================================
-      // CHECK 1: FACE FOUND & PROPERLY SIZED
-      // ============================================================
       if (faces.isEmpty) {
         _resetHold();
         return const VerificationResult(
           state: VerificationState.searchingFace,
-          messageUrdu: 'چہرہ نہیں نظر آ رہا',
-          messageEng: 'Face not found. Show your face',
+          feedback: VerificationFeedback.faceNotFound,
+          messageUrdu: 'چہرہ نظر نہیں آ رہا',
+          messageEng: 'Face not detected',
           holdProgress: 0.0,
         );
       }
 
       final Face face = faces.first;
-
-      // Face clarity / posture check: Reject extreme tilts (yaw or roll > 35 degrees)
-      final rotY = face.headEulerAngleY ?? 0;
-      final rotZ = face.headEulerAngleZ ?? 0;
-      if (rotY.abs() > 35 || rotZ.abs() > 35) {
-        _resetHold();
-        return const VerificationResult(
-          state: VerificationState.searchingFace,
-          messageUrdu: 'اپنا چہرہ سیدھا رکھیں',
-          messageEng: 'Look straight at camera',
-          holdProgress: 0.0,
-        );
-      }
-
-      // ============================================================
-      // CHECK 2: EYES OPEN CHECK
-      // ============================================================
-      final double leftEye = face.leftEyeOpenProbability ?? 0.0;
-      final double rightEye = face.rightEyeOpenProbability ?? 0.0;
-      final double smile = face.smilingProbability ?? 0.0;
-
-      final bool bothEyesOpen = leftEye >= AppConstants.eyeOpenThreshold &&
-          rightEye >= AppConstants.eyeOpenThreshold;
-
-      // ============================================================
-      // CHECK 3 & 4: INTERACTIVE LIVE CHALLENGE (Blink or Smile)
-      // ============================================================
-      if (!_challengePassed) {
-        if (_activeChallenge == FaceChallengeType.blink) {
-          // Blink logic: Open -> Closed (< 0.3) -> Open (> 0.7)
-          if (!_blinkEyesWereOpen) {
-            if (bothEyesOpen) {
-              _blinkEyesWereOpen = true;
-              _blinkStartTime = DateTime.now();
-            }
-          } else if (!_blinkEyesClosedDetected) {
-            // Check if eyes closed
-            final bool bothClosed = leftEye < AppConstants.eyeClosedThreshold &&
-                rightEye < AppConstants.eyeClosedThreshold;
-            if (bothClosed) {
-              _blinkEyesClosedDetected = true;
-            } else if (_blinkStartTime != null &&
-                DateTime.now().difference(_blinkStartTime!).inMilliseconds >
-                    AppConstants.blinkTimeWindowMs) {
-              // Timeout - restart blink sequence
-              _blinkEyesWereOpen = false;
-            }
-          } else {
-            // Waiting for eyes to open again
-            if (bothEyesOpen) {
-              _challengePassed = true; // Blink complete!
-            }
-          }
-
-          if (!_challengePassed) {
-            _resetHold();
-            return VerificationResult(
-              state: VerificationState.challenging,
-              messageUrdu: 'ایک بار پلک جھپکائیں',
-              messageEng: 'Blink once to verify',
-              leftEyeOpen: leftEye,
-              rightEyeOpen: rightEye,
-              holdProgress: 0.0,
-            );
-          }
-        } else {
-          // Smile challenge logic: Smiling > 0.7 for consecutive frames
-          if (smile >= AppConstants.smileThreshold) {
-            _consecutiveSmileFrames++;
-            if (_consecutiveSmileFrames >=
-                AppConstants.smileConfirmationFrames) {
-              _challengePassed = true;
-            }
-          } else {
-            _consecutiveSmileFrames = 0;
-          }
-
-          if (!_challengePassed) {
-            _resetHold();
-            return VerificationResult(
-              state: VerificationState.challenging,
-              messageUrdu: 'تھوڑا سا مسکرائیں',
-              messageEng: 'Please smile to verify',
-              smileProb: smile,
-              holdProgress: 0.0,
-            );
-          }
-        }
-      }
-
-      // If challenge is passed, ensure eyes remain open
-      if (!bothEyesOpen) {
-        _resetHold();
-        return VerificationResult(
-          state: VerificationState.eyesClosed,
-          messageUrdu: 'اپنی آنکھیں کھولیں',
-          messageEng: 'Keep both eyes open',
-          leftEyeOpen: leftEye,
-          rightEyeOpen: rightEye,
-          holdProgress: 0.0,
-        );
-      }
-
-      // ============================================================
-      // CHECK 5: CONTINUOUS 3-SECOND HOLD
-      // ============================================================
-      final now = DateTime.now();
-      _holdStartTime ??= now;
-
-      final elapsedMs = now.difference(_holdStartTime!).inMilliseconds;
-      _holdProgress = (elapsedMs / (AppConstants.holdDurationSeconds * 1000))
-          .clamp(0.0, 1.0);
-
-      if (_holdProgress >= 1.0) {
-        // SUCCESS! 3 continuous seconds passed
-        return VerificationResult(
-          state: VerificationState.verified,
-          messageUrdu: 'شاباش! آپ اٹھ گئے',
-          messageEng: 'Verified! You are awake',
-          holdProgress: 1.0,
-          isVerified: true,
-          leftEyeOpen: leftEye,
-          rightEyeOpen: rightEye,
-          smileProb: smile,
-        );
-      }
-
-      final secondsRemaining =
-          (AppConstants.holdDurationSeconds - (elapsedMs / 1000))
-              .toStringAsFixed(1);
-
-      return VerificationResult(
-        state: VerificationState.holding,
-        messageUrdu: 'تین سیکنڈ رکیں ($secondsRemaining s)',
-        messageEng: 'Hold still for 3 seconds',
-        holdProgress: _holdProgress,
-        leftEyeOpen: leftEye,
-        rightEyeOpen: rightEye,
-        smileProb: smile,
+      return evaluateFaceMetrics(
+        headEulerAngleY: face.headEulerAngleY,
+        headEulerAngleZ: face.headEulerAngleZ,
+        leftEyeOpenProbability: face.leftEyeOpenProbability,
+        rightEyeOpenProbability: face.rightEyeOpenProbability,
+        smilingProbability: face.smilingProbability,
       );
     } catch (_) {
       return VerificationResult(
         state: VerificationState.searchingFace,
-        messageUrdu: 'چہرہ تلاش کر رہے ہیں',
-        messageEng: 'Processing frame',
+        feedback: VerificationFeedback.searching,
+        messageUrdu: 'چہرہ تلاش کر رہے ہیں...',
+        messageEng: 'Searching for your face...',
         holdProgress: _holdProgress,
       );
     } finally {
@@ -322,12 +263,189 @@ class FaceDetectionService {
     }
   }
 
+  /// Pure state-machine evaluation from detected face metrics
+  VerificationResult evaluateFaceMetrics({
+    double? headEulerAngleY,
+    double? headEulerAngleZ,
+    double? leftEyeOpenProbability,
+    double? rightEyeOpenProbability,
+    double? smilingProbability,
+    DateTime? nowOverride,
+  }) {
+    final now = nowOverride ?? DateTime.now();
+
+    // 1. Head alignment check
+    final rotY = headEulerAngleY ?? 0;
+    final rotZ = headEulerAngleZ ?? 0;
+    if (rotY.abs() > 35 || rotZ.abs() > 35) {
+      _resetHold();
+      return const VerificationResult(
+        state: VerificationState.searchingFace,
+        feedback: VerificationFeedback.alignStraight,
+        messageUrdu: 'اپنا چہرہ سیدھا رکھیں',
+        messageEng: 'Look straight at the camera',
+        holdProgress: 0.0,
+      );
+    }
+
+    // 2. Ensure eye classification probabilities are available
+    if (leftEyeOpenProbability == null || rightEyeOpenProbability == null) {
+      _resetHold();
+      return const VerificationResult(
+        state: VerificationState.searchingFace,
+        feedback: VerificationFeedback.improveLighting,
+        messageUrdu: 'آنکھیں واضح نہیں، روشنی بہتر کریں',
+        messageEng: 'Eyes unclear — improve lighting',
+        holdProgress: 0.0,
+      );
+    }
+
+    final double leftEye = leftEyeOpenProbability;
+    final double rightEye = rightEyeOpenProbability;
+    final double smile = smilingProbability ?? 0.0;
+
+    final bool bothEyesOpen = leftEye >= AppConstants.eyeOpenThreshold &&
+        rightEye >= AppConstants.eyeOpenThreshold;
+
+    // 3. Interactive live challenge (Blink or Smile)
+    if (!_challengePassed) {
+      if (_activeChallenge == FaceChallengeType.blink) {
+        if (!_blinkEyesWereOpen) {
+          if (bothEyesOpen) {
+            _blinkEyesWereOpen = true;
+            _blinkStartTime = now;
+          }
+        } else if (!_blinkEyesClosedDetected) {
+          final bool bothClosed = leftEye <= AppConstants.eyeClosedThreshold &&
+              rightEye <= AppConstants.eyeClosedThreshold;
+          if (bothClosed) {
+            _blinkEyesClosedDetected = true;
+          } else if (_blinkStartTime != null &&
+              now.difference(_blinkStartTime!).inMilliseconds >
+                  AppConstants.blinkTimeWindowMs) {
+            // Reset window so user can blink naturally anytime
+            _blinkStartTime = now;
+          }
+        } else {
+          if (bothEyesOpen) {
+            _challengePassed = true;
+          }
+        }
+
+        if (!_challengePassed) {
+          _resetHold();
+          final VerificationFeedback feedback;
+          final String urdu;
+          final String eng;
+          if (!_blinkEyesWereOpen) {
+            feedback = VerificationFeedback.blinkOpenFirst;
+            urdu = 'آنکھیں کھولیں، پھر ایک بار پلک جھپکائیں';
+            eng = 'Open eyes, then blink once';
+          } else if (!_blinkEyesClosedDetected) {
+            feedback = VerificationFeedback.blinkNow;
+            urdu = 'اب ایک بار پلک جھپکائیں!';
+            eng = 'Blink once now!';
+          } else {
+            feedback = VerificationFeedback.blinkReopen;
+            urdu = 'شاباش! اب آنکھیں کھولیں';
+            eng = 'Great! Now open your eyes';
+          }
+
+          return VerificationResult(
+            state: VerificationState.challenging,
+            feedback: feedback,
+            messageUrdu: urdu,
+            messageEng: eng,
+            leftEyeOpen: leftEye,
+            rightEyeOpen: rightEye,
+            holdProgress: 0.0,
+          );
+        }
+      } else {
+        // Smile challenge
+        if (smile >= AppConstants.smileThreshold) {
+          _consecutiveSmileFrames++;
+          if (_consecutiveSmileFrames >=
+              AppConstants.smileConfirmationFrames) {
+            _challengePassed = true;
+          }
+        } else {
+          _consecutiveSmileFrames = 0;
+        }
+
+        if (!_challengePassed) {
+          _resetHold();
+          return VerificationResult(
+            state: VerificationState.challenging,
+            feedback: VerificationFeedback.smilePrompt,
+            messageUrdu: 'تھوڑا سا مسکرائیں',
+            messageEng: 'Please smile to verify',
+            smileProb: smile,
+            leftEyeOpen: leftEye,
+            rightEyeOpen: rightEye,
+            holdProgress: 0.0,
+          );
+        }
+      }
+    }
+
+    // 4. Eyes must stay open for continuous 3-second hold
+    if (!bothEyesOpen) {
+      _resetHold();
+      return VerificationResult(
+        state: VerificationState.eyesClosed,
+        feedback: VerificationFeedback.eyesClosed,
+        messageUrdu: 'دونوں آنکھیں پوری کھولیں',
+        messageEng: 'Keep both eyes open',
+        leftEyeOpen: leftEye,
+        rightEyeOpen: rightEye,
+        holdProgress: 0.0,
+      );
+    }
+
+    // 5. Continuous 3-second hold timer
+    _holdStartTime ??= now;
+    final elapsedMs = now.difference(_holdStartTime!).inMilliseconds;
+    const totalHoldMs = AppConstants.holdDurationSeconds * 1000;
+    _holdProgress = (elapsedMs / totalHoldMs).clamp(0.0, 1.0);
+
+    if (_holdProgress >= 1.0) {
+      return VerificationResult(
+        state: VerificationState.verified,
+        feedback: VerificationFeedback.verified,
+        messageUrdu: 'شاباش! تصدیق مکمل',
+        messageEng: 'Verified! You are awake',
+        holdProgress: 1.0,
+        remainingSeconds: 0.0,
+        isVerified: true,
+        leftEyeOpen: leftEye,
+        rightEyeOpen: rightEye,
+        smileProb: smile,
+      );
+    }
+
+    final remaining =
+        (AppConstants.holdDurationSeconds - (elapsedMs / 1000.0))
+            .clamp(0.0, AppConstants.holdDurationSeconds.toDouble());
+
+    return VerificationResult(
+      state: VerificationState.holding,
+      feedback: VerificationFeedback.holdSteady,
+      messageUrdu: 'بالکل درست! ${remaining.toStringAsFixed(1)} سیکنڈ رکیں',
+      messageEng: 'Hold steady for ${remaining.toStringAsFixed(1)}s',
+      holdProgress: _holdProgress,
+      remainingSeconds: remaining,
+      leftEyeOpen: leftEye,
+      rightEyeOpen: rightEye,
+      smileProb: smile,
+    );
+  }
+
   void _resetHold() {
     _holdStartTime = null;
     _holdProgress = 0.0;
   }
 
-  /// CameraImage ko ML Kit InputImage format mein convert karne ka helper
   InputImage? _convertCameraImageToInputImage({
     required CameraImage cameraImage,
     required CameraDescription cameraDescription,
@@ -337,7 +455,9 @@ class FaceDetectionService {
       final sensorOrientation = cameraDescription.sensorOrientation;
       InputImageRotation? rotation;
 
-      if (Platform.isAndroid) {
+      if (Platform.isIOS) {
+        rotation = InputImageRotationValue.fromRawValue(sensorOrientation);
+      } else if (Platform.isAndroid) {
         var rotationCompensation = _orientations[deviceOrientation];
         if (rotationCompensation == null) return null;
         if (cameraDescription.lensDirection == CameraLensDirection.front) {
@@ -352,36 +472,89 @@ class FaceDetectionService {
 
       if (rotation == null) return null;
 
-      final format = InputImageFormatValue.fromRawValue(cameraImage.format.raw);
-      if (format == null) return null;
+      final rawFormat = InputImageFormatValue.fromRawValue(
+        cameraImage.format.raw,
+      );
+      if (rawFormat == null) return null;
 
-      // Handle multi-plane YUV420 or single plane NV21
-      final Uint8List bytes;
-      if (cameraImage.planes.length == 1) {
-        bytes = cameraImage.planes.first.bytes;
-      } else {
-        // Concatenate all planes
-        final allBytes = BytesBuilder();
-        for (final plane in cameraImage.planes) {
-          allBytes.add(plane.bytes);
-        }
-        bytes = allBytes.toBytes();
+      // Fast path for single-plane NV21 (Android) or BGRA8888 (iOS)
+      if (cameraImage.planes.length == 1 &&
+          ((Platform.isAndroid && rawFormat == InputImageFormat.nv21) ||
+              (Platform.isIOS && rawFormat == InputImageFormat.bgra8888))) {
+        final plane = cameraImage.planes.first;
+        return InputImage.fromBytes(
+          bytes: plane.bytes,
+          metadata: InputImageMetadata(
+            size: Size(
+              cameraImage.width.toDouble(),
+              cameraImage.height.toDouble(),
+            ),
+            rotation: rotation,
+            format: rawFormat,
+            bytesPerRow: plane.bytesPerRow,
+          ),
+        );
       }
 
-      final metadata = InputImageMetadata(
-        size: Size(
-          cameraImage.width.toDouble(),
-          cameraImage.height.toDouble(),
-        ),
-        rotation: rotation,
-        format: format,
-        bytesPerRow: cameraImage.planes.first.bytesPerRow,
-      );
+      // Convert multi-plane Android YUV_420_888 to tight NV21 buffer for ML Kit
+      if (Platform.isAndroid && cameraImage.planes.length >= 3) {
+        final nv21Bytes = _yuv420ToNv21(cameraImage);
+        return InputImage.fromBytes(
+          bytes: nv21Bytes,
+          metadata: InputImageMetadata(
+            size: Size(
+              cameraImage.width.toDouble(),
+              cameraImage.height.toDouble(),
+            ),
+            rotation: rotation,
+            format: InputImageFormat.nv21,
+            bytesPerRow: cameraImage.width,
+          ),
+        );
+      }
 
-      return InputImage.fromBytes(bytes: bytes, metadata: metadata);
+      return null;
     } catch (_) {
       return null;
     }
+  }
+
+  /// Convert 3-plane YUV_420_888 (with arbitrary row/pixel strides) to NV21
+  Uint8List _yuv420ToNv21(CameraImage image) {
+    final int width = image.width;
+    final int height = image.height;
+    final yPlane = image.planes[0];
+    final uPlane = image.planes[1];
+    final vPlane = image.planes[2];
+
+    final nv21 = Uint8List(width * height + (width * height ~/ 2));
+    int destIndex = 0;
+
+    // Copy Y plane
+    for (int row = 0; row < height; row++) {
+      final rowStart = row * yPlane.bytesPerRow;
+      nv21.setRange(destIndex, destIndex + width, yPlane.bytes, rowStart);
+      destIndex += width;
+    }
+
+    // Copy VU interleaved for NV21
+    final int uvHeight = height ~/ 2;
+    final int uvWidth = width ~/ 2;
+    final int uPixelStride = uPlane.bytesPerPixel ?? 1;
+    final int vPixelStride = vPlane.bytesPerPixel ?? 1;
+
+    for (int row = 0; row < uvHeight; row++) {
+      final int uRowStart = row * uPlane.bytesPerRow;
+      final int vRowStart = row * vPlane.bytesPerRow;
+      for (int col = 0; col < uvWidth; col++) {
+        final int vIndex = vRowStart + col * vPixelStride;
+        final int uIndex = uRowStart + col * uPixelStride;
+        nv21[destIndex++] = vPlane.bytes[vIndex];
+        nv21[destIndex++] = uPlane.bytes[uIndex];
+      }
+    }
+
+    return nv21;
   }
 
   static const Map<DeviceOrientation, int> _orientations = {
@@ -391,7 +564,6 @@ class FaceDetectionService {
     DeviceOrientation.landscapeRight: 270,
   };
 
-  /// Clean up native resources
   Future<void> dispose() async {
     try {
       await _faceDetector?.close();

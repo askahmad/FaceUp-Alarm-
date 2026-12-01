@@ -1,18 +1,36 @@
 // lib/models/alarm_model.dart
 // FaceUp Alarm - Alarm Data Model
-// Ye class ek alarm ki saari information store karti hai
 
 import 'dart:convert';
 
+enum AlarmChallengePreference {
+  random,
+  blink,
+  smile;
+
+  static AlarmChallengePreference fromName(String? value) {
+    switch (value) {
+      case 'blink':
+        return AlarmChallengePreference.blink;
+      case 'smile':
+        return AlarmChallengePreference.smile;
+      default:
+        return AlarmChallengePreference.random;
+    }
+  }
+}
+
 class AlarmModel {
-  final String id; // Unique ID - timestamp se banate hain
-  final int hour; // 0-23 (24-hour format)
+  final String id;
+  final int hour; // 0-23
   final int minute; // 0-59
-  final List<int> repeatDays; // Android days: 1=Sun, 2=Mon...7=Sat
-  final String ringtoneUri; // Android ringtone content URI
-  final String ringtoneName; // Display name: "Default Alarm"
-  final bool faceMode; // true = face se band karna hoga
-  final bool isEnabled; // true = alarm active hai
+  final List<int> repeatDays; // Android Calendar: 1=Sun, 2=Mon...7=Sat
+  final String ringtoneUri; // '', 'type_ringtone', 'type_notification', or content URI
+  final String ringtoneName;
+  final String label;
+  final bool faceMode;
+  final AlarmChallengePreference challengePreference;
+  final bool isEnabled;
   final int createdAt; // Milliseconds since epoch
 
   const AlarmModel({
@@ -21,67 +39,68 @@ class AlarmModel {
     required this.minute,
     this.repeatDays = const [],
     this.ringtoneUri = '',
-    this.ringtoneName = 'ڈیفالٹ / Default',
+    this.ringtoneName = 'Default Alarm',
+    this.label = '',
     this.faceMode = true,
+    this.challengePreference = AlarmChallengePreference.random,
     this.isEnabled = true,
     required this.createdAt,
   });
 
-  // ============================================================
-  // FACTORY CONSTRUCTORS
-  // ============================================================
-
-  /// Naya alarm banao
+  /// Create a new AlarmModel with unique timestamp ID
   factory AlarmModel.create({
     required int hour,
     required int minute,
     List<int> repeatDays = const [],
     String ringtoneUri = '',
-    String ringtoneName = 'ڈیفالٹ / Default',
+    String ringtoneName = 'Default Alarm',
+    String label = '',
     bool faceMode = true,
+    AlarmChallengePreference challengePreference =
+        AlarmChallengePreference.random,
   }) {
     final now = DateTime.now().millisecondsSinceEpoch;
     return AlarmModel(
       id: 'alarm_$now',
       hour: hour,
       minute: minute,
-      repeatDays: repeatDays,
+      repeatDays: List<int>.from(repeatDays),
       ringtoneUri: ringtoneUri,
       ringtoneName: ringtoneName,
+      label: label.trim(),
       faceMode: faceMode,
+      challengePreference: challengePreference,
       isEnabled: true,
       createdAt: now,
     );
   }
 
-  /// JSON se AlarmModel banao (SharedPreferences se read karte waqt)
+  /// Deserialize from JSON map
   factory AlarmModel.fromJson(Map<String, dynamic> json) {
     return AlarmModel(
       id: json['id'] as String? ?? 'alarm_unknown',
       hour: json['hour'] as int? ?? 7,
       minute: json['minute'] as int? ?? 0,
       repeatDays: (json['repeatDays'] as List<dynamic>?)
-              ?.map((e) => e as int)
+              ?.map((e) => (e as num).toInt())
               .toList() ??
           [],
       ringtoneUri: json['ringtoneUri'] as String? ?? '',
-      ringtoneName: json['ringtoneName'] as String? ?? 'ڈیفالٹ / Default',
+      ringtoneName: json['ringtoneName'] as String? ?? 'Default Alarm',
+      label: json['label'] as String? ?? '',
       faceMode: json['faceMode'] as bool? ?? true,
+      challengePreference: AlarmChallengePreference.fromName(
+        json['challengePreference'] as String?,
+      ),
       isEnabled: json['isEnabled'] as bool? ?? true,
       createdAt: json['createdAt'] as int? ?? 0,
     );
   }
 
-  /// JSON String se AlarmModel banao
   factory AlarmModel.fromJsonString(String jsonString) {
     return AlarmModel.fromJson(jsonDecode(jsonString) as Map<String, dynamic>);
   }
 
-  // ============================================================
-  // SERIALIZATION - JSON mein convert karna
-  // ============================================================
-
-  /// AlarmModel ko JSON Map mein convert karo
   Map<String, dynamic> toJson() {
     return {
       'id': id,
@@ -90,20 +109,16 @@ class AlarmModel {
       'repeatDays': repeatDays,
       'ringtoneUri': ringtoneUri,
       'ringtoneName': ringtoneName,
+      'label': label,
       'faceMode': faceMode,
+      'challengePreference': challengePreference.name,
       'isEnabled': isEnabled,
       'createdAt': createdAt,
     };
   }
 
-  /// JSON Map ko String mein convert karo (storage ke liye)
   String toJsonString() => jsonEncode(toJson());
 
-  // ============================================================
-  // COPY WITH - Partial update ke liye
-  // ============================================================
-
-  /// Existing alarm ki copy banao kuch fields change karke
   AlarmModel copyWith({
     String? id,
     int? hour,
@@ -111,7 +126,9 @@ class AlarmModel {
     List<int>? repeatDays,
     String? ringtoneUri,
     String? ringtoneName,
+    String? label,
     bool? faceMode,
+    AlarmChallengePreference? challengePreference,
     bool? isEnabled,
     int? createdAt,
   }) {
@@ -122,30 +139,46 @@ class AlarmModel {
       repeatDays: repeatDays ?? this.repeatDays,
       ringtoneUri: ringtoneUri ?? this.ringtoneUri,
       ringtoneName: ringtoneName ?? this.ringtoneName,
+      label: label ?? this.label,
       faceMode: faceMode ?? this.faceMode,
+      challengePreference: challengePreference ?? this.challengePreference,
       isEnabled: isEnabled ?? this.isEnabled,
       createdAt: createdAt ?? this.createdAt,
     );
   }
 
-  // ============================================================
-  // COMPUTED PROPERTIES
-  // ============================================================
-
-  /// One-time alarm hai ya repeating?
   bool get isRepeating => repeatDays.isNotEmpty;
 
-  /// Alarm ID ko integer mein convert (AlarmManager ke liye)
-  /// AlarmManager ko int ID chahiye hoti hai
+  static String inferRingtoneId(String uri) {
+    switch (uri) {
+      case '':
+      case 'type_alarm':
+      case 'default_alarm':
+        return 'default_alarm';
+      case 'type_ringtone':
+      case 'system_ringtone':
+        return 'system_ringtone';
+      case 'type_notification':
+      case 'system_notification':
+        return 'system_notification';
+      default:
+        return 'custom';
+    }
+  }
+
+  /// Integer ID for Android AlarmManager PendingIntent
   int get androidAlarmId {
-    // ID format: "alarm_1700000000000"
-    // Last 9 digits use karo (integer overflow se bachne ke liye)
     final parts = id.split('_');
     if (parts.length >= 2) {
-      final ms = int.tryParse(parts.last) ?? 0;
-      return ms % 2147483647; // Max int value se modulo
+      final ms = int.tryParse(parts.last);
+      if (ms != null && ms > 0) {
+        return ms % 2147483647;
+      }
     }
-    return createdAt % 2147483647;
+    if (createdAt > 0) {
+      return createdAt % 2147483647;
+    }
+    return id.hashCode.abs() % 2147483647;
   }
 
   @override

@@ -1,47 +1,98 @@
 // test/widget_test.dart
-// FaceUp Alarm - Comprehensive Tests for Step 1, 2, 3, 4, and 5
+// FaceUp Alarm - Comprehensive Unit & Bilingual Widget Tests
 
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:face_up_alarm/l10n/app_strings.dart';
 import 'package:face_up_alarm/main.dart';
 import 'package:face_up_alarm/models/alarm_model.dart';
 import 'package:face_up_alarm/models/wake_history_model.dart';
-import 'package:face_up_alarm/services/storage_service.dart';
-import 'package:face_up_alarm/services/face_detection_service.dart';
-import 'package:face_up_alarm/utils/date_time_utils.dart';
-import 'package:face_up_alarm/screens/set_alarm_screen.dart';
 import 'package:face_up_alarm/screens/alarm_ringing_screen.dart';
+import 'package:face_up_alarm/screens/set_alarm_screen.dart';
+import 'package:face_up_alarm/services/alarm_service.dart';
+import 'package:face_up_alarm/services/face_detection_service.dart';
+import 'package:face_up_alarm/services/language_service.dart';
+import 'package:face_up_alarm/services/storage_service.dart';
+import 'package:face_up_alarm/utils/app_constants.dart';
+import 'package:face_up_alarm/utils/date_time_utils.dart';
+import 'package:face_up_alarm/widgets/alarm_card.dart';
 import 'package:face_up_alarm/widgets/face_guide.dart';
 import 'package:face_up_alarm/widgets/verification_progress.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() async {
-    // Mock SharedPreferences
     SharedPreferences.setMockInitialValues({});
     await StorageService().init();
+    await LanguageService().setLanguage(AppLanguage.english);
 
-    // Mock ML Kit method channels
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
+    // Mock native method channels
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    messenger.setMockMethodCallHandler(
       const MethodChannel('google_mlkit_face_detector'),
+      (MethodCall methodCall) async => null,
+    );
+
+    messenger.setMockMethodCallHandler(
+      const MethodChannel(AppConstants.alarmMethodChannel),
       (MethodCall methodCall) async {
-        return null;
+        switch (methodCall.method) {
+          case 'scheduleAlarm':
+          case 'cancelAlarm':
+          case 'stopAlarm':
+          case 'canScheduleExactAlarms':
+          case 'hasCameraPermission':
+          case 'areNotificationsEnabled':
+          case 'canUseFullScreenIntent':
+            return true;
+          case 'getActiveRingingAlarmId':
+            return null;
+          default:
+            return null;
+        }
+      },
+    );
+
+    messenger.setMockMethodCallHandler(
+      const MethodChannel(AppConstants.ringtoneMethodChannel),
+      (MethodCall methodCall) async {
+        if (methodCall.method == 'getAvailableRingtones') {
+          return [
+            {'id': 'default_alarm', 'name': 'Default Alarm', 'uri': ''},
+            {
+              'id': 'system_ringtone',
+              'name': 'Phone Ringtone',
+              'uri': 'type_ringtone',
+            },
+            {
+              'id': 'system_notification',
+              'name': 'Notification Sound',
+              'uri': 'type_notification',
+            },
+          ];
+        }
+        return true;
       },
     );
   });
 
   group('AlarmModel Tests', () {
-    test('Create AlarmModel and serialize to JSON and back', () {
+    test('Create AlarmModel and serialize/deserialize JSON cleanly', () {
       final alarm = AlarmModel.create(
         hour: 6,
         minute: 30,
         repeatDays: [2, 3, 4, 5, 6],
         faceMode: true,
-        ringtoneName: 'Test Ringtone',
+        challengePreference: AlarmChallengePreference.smile,
+        label: 'Fajr',
+        ringtoneName: 'Phone Ringtone',
+        ringtoneUri: 'type_ringtone',
       );
 
       final json = alarm.toJson();
@@ -52,252 +103,554 @@ void main() {
       expect(fromJson.minute, 30);
       expect(fromJson.repeatDays, [2, 3, 4, 5, 6]);
       expect(fromJson.faceMode, true);
+      expect(fromJson.challengePreference, AlarmChallengePreference.smile);
+      expect(fromJson.label, 'Fajr');
       expect(fromJson.isEnabled, true);
-      expect(fromJson.ringtoneName, 'Test Ringtone');
+      expect(fromJson.ringtoneUri, 'type_ringtone');
       expect(fromJson.androidAlarmId > 0, true);
     });
 
     test('AlarmModel copyWith updates fields properly', () {
       final alarm = AlarmModel.create(hour: 7, minute: 0);
-      final updated = alarm.copyWith(hour: 8, isEnabled: false);
+      final updated = alarm.copyWith(
+        hour: 8,
+        isEnabled: false,
+        label: 'Work',
+      );
 
       expect(updated.hour, 8);
       expect(updated.minute, 0);
       expect(updated.isEnabled, false);
+      expect(updated.label, 'Work');
       expect(updated.id, alarm.id);
     });
   });
 
-  group('DateTimeUtils Tests', () {
-    test('formatTime12Hour formats properly for AM and PM', () {
+  group('DateTimeUtils Bilingual Tests', () {
+    test('formatTime12Hour formats properly for English and Urdu', () {
       expect(DateTimeUtils.formatTime12Hour(7, 5), '7:05 AM');
       expect(DateTimeUtils.formatTime12Hour(0, 0), '12:00 AM');
       expect(DateTimeUtils.formatTime12Hour(12, 0), '12:00 PM');
       expect(DateTimeUtils.formatTime12Hour(23, 45), '11:45 PM');
+
+      expect(
+        DateTimeUtils.formatTime12Hour(7, 5, language: AppLanguage.urdu),
+        '7:05 صبح',
+      );
+      expect(
+        DateTimeUtils.formatTime12Hour(14, 0, language: AppLanguage.urdu),
+        '2:00 دوپہر',
+      );
+      expect(
+        DateTimeUtils.formatTime12Hour(18, 0, language: AppLanguage.urdu),
+        '6:00 شام',
+      );
+      expect(
+        DateTimeUtils.formatTime12Hour(23, 0, language: AppLanguage.urdu),
+        '11:00 رات',
+      );
     });
 
-    test('getRepeatDaysLabel shows accurate text', () {
-      expect(DateTimeUtils.getRepeatDaysLabel([]), 'صرف ایک بار / One time');
-      expect(DateTimeUtils.getRepeatDaysLabel([2, 3, 4, 5, 6]),
-          'پیر تا جمعہ / Weekdays');
-      expect(DateTimeUtils.getRepeatDaysLabel([1, 2, 3, 4, 5, 6, 7]),
-          'ہر روز / Every day');
+    test('getRepeatDaysLabel localizes properly in English and Urdu', () {
+      expect(
+        DateTimeUtils.getRepeatDaysLabel([], language: AppLanguage.english),
+        'Once',
+      );
+      expect(
+        DateTimeUtils.getRepeatDaysLabel([], language: AppLanguage.urdu),
+        'صرف ایک بار',
+      );
+      expect(
+        DateTimeUtils.getRepeatDaysLabel(
+          [2, 3, 4, 5, 6],
+          language: AppLanguage.english,
+        ),
+        'Weekdays',
+      );
+      expect(
+        DateTimeUtils.getRepeatDaysLabel(
+          [2, 3, 4, 5, 6],
+          language: AppLanguage.urdu,
+        ),
+        'پیر تا جمعہ',
+      );
+      expect(
+        DateTimeUtils.getRepeatDaysLabel(
+          [1, 2, 3, 4, 5, 6, 7],
+          language: AppLanguage.english,
+        ),
+        'Every day',
+      );
+      expect(
+        DateTimeUtils.getRepeatDaysLabel(
+          [1, 2, 3, 4, 5, 6, 7],
+          language: AppLanguage.urdu,
+        ),
+        'ہر روز',
+      );
     });
 
     test('getNextAlarmTime never schedules in the past', () {
       final now = DateTime.now();
-      // Schedule an alarm for 1 hour ago
       final pastHour = (now.hour - 1 + 24) % 24;
       final nextTime = DateTimeUtils.getNextAlarmTime(pastHour, now.minute, []);
 
-      expect(nextTime != null, true);
+      expect(nextTime, isNotNull);
       expect(nextTime!.isAfter(now), true);
+    });
+
+    test('getNextAlarmDescription returns accurate localized countdowns', () {
+      final ref = DateTime(2026, 12, 1, 7, 0);
+      final enDesc = DateTimeUtils.getNextAlarmDescription(
+        9,
+        30,
+        [],
+        language: AppLanguage.english,
+        referenceNow: ref,
+      );
+      final urDesc = DateTimeUtils.getNextAlarmDescription(
+        9,
+        30,
+        [],
+        language: AppLanguage.urdu,
+        referenceNow: ref,
+      );
+      expect(enDesc, '9:30 AM • in 2h 30m');
+      expect(urDesc, '9:30 صبح • 2 گھنٹے 30 منٹ بعد');
     });
   });
 
-  group('StorageService Tests', () {
-    test('saveAlarm, getAllAlarms, toggleAlarm and deleteAlarm', () async {
+  group('StorageService & LanguageService Tests', () {
+    test('saveAlarm, toggleAlarm, deleteAlarm and wakeHistory', () async {
       final storage = StorageService();
       final alarm = AlarmModel.create(hour: 7, minute: 15);
 
-      final saved = await storage.saveAlarm(alarm);
-      expect(saved, true);
+      expect(await storage.saveAlarm(alarm), true);
+      expect(storage.getAllAlarms().length, 1);
 
-      final alarms = storage.getAllAlarms();
-      expect(alarms.length, 1);
-      expect(alarms.first.id, alarm.id);
-
-      // Toggle
       await storage.toggleAlarm(alarm.id, false);
       expect(storage.getAllAlarms().first.isEnabled, false);
 
-      // Delete
       await storage.deleteAlarm(alarm.id);
       expect(storage.getAllAlarms().isEmpty, true);
-    });
 
-    test('StorageService persists and retrieves wake history', () async {
-      final storage = StorageService();
       final now = DateTime.now().millisecondsSinceEpoch;
-
       final history = WakeHistoryModel(
         alarmId: 'alarm_test',
-        wakeTime: now,
+        wakeTime: now + 5 * 60000,
         scheduledTime: now,
       );
+      expect(await storage.saveWakeHistory(history), true);
+      expect(storage.getAllWakeHistory().last.minutesLate, 5);
+    });
 
-      final saved = await storage.saveWakeHistory(history);
-      expect(saved, true);
+    test('LanguageService persists Urdu and English selection', () async {
+      final langService = LanguageService();
+      await langService.setLanguage(AppLanguage.urdu);
+      expect(langService.isUrdu, true);
+      expect(StorageService().getLanguageCode(), 'ur');
 
-      final list = storage.getAllWakeHistory();
-      expect(list.isNotEmpty, true);
-      expect(list.last.alarmId, 'alarm_test');
+      await langService.toggleLanguage();
+      expect(langService.isEnglish, true);
+      expect(StorageService().getLanguageCode(), 'en');
+    });
+
+    test('AlarmService handleAlarmDismissed disables one-time alarm', () async {
+      final oneTime = AlarmModel.create(hour: 6, minute: 0);
+      await StorageService().saveAlarm(oneTime);
+
+      await AlarmService().handleAlarmDismissed(oneTime.id);
+      expect(StorageService().getAlarmById(oneTime.id)?.isEnabled, false);
     });
   });
 
-  group('Step 7 WakeHistoryModel Tests', () {
-    test('WakeHistoryModel serialization and minutesLate calculation', () {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final history = WakeHistoryModel(
-        alarmId: 'alarm_123',
-        wakeTime: now + 5 * 60 * 1000, // 5 minutes later
-        scheduledTime: now,
-      );
-
-      final json = history.toJson();
-      final fromJson = WakeHistoryModel.fromJson(json);
-
-      expect(fromJson.alarmId, 'alarm_123');
-      expect(fromJson.minutesLate, 5);
-      expect(fromJson.wakeTime, history.wakeTime);
-    });
-  });
-
-  group('Step 5 FaceDetectionService Unit Tests', () {
-    test('FaceDetectionService initializes with blink and smile challenge',
-        () async {
+  group('FaceDetectionService State Machine Tests', () {
+    test('Blink challenge completes 3-second hold end-to-end', () {
       final service = FaceDetectionService();
+      service.initStateOnly(challenge: FaceChallengeType.blink);
+      final t0 = DateTime(2026, 12, 1, 7, 0, 0);
 
-      service.init(challenge: FaceChallengeType.blink);
-      expect(service.activeChallenge, FaceChallengeType.blink);
-      expect(service.activeChallengeUrdu, 'ایک بار پلک جھپکائیں');
-      expect(service.activeChallengeEng, 'Blink Once');
+      // 1. Eyes open -> armed for blink
+      var res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: 0.9,
+        rightEyeOpenProbability: 0.9,
+        nowOverride: t0,
+      );
+      expect(res.state, VerificationState.challenging);
+      expect(res.feedback, VerificationFeedback.blinkNow);
 
-      service.init(challenge: FaceChallengeType.smile);
-      expect(service.activeChallenge, FaceChallengeType.smile);
-      expect(service.activeChallengeUrdu, 'مسکرائیں');
-      expect(service.activeChallengeEng, 'Smile');
+      // 2. Blink closed
+      res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: 0.1,
+        rightEyeOpenProbability: 0.1,
+        nowOverride: t0.add(const Duration(milliseconds: 200)),
+      );
+      expect(res.feedback, VerificationFeedback.blinkReopen);
 
-      await service.dispose();
+      // 3. Re-open eyes -> blink passed, starts 3s hold
+      res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: 0.92,
+        rightEyeOpenProbability: 0.95,
+        nowOverride: t0.add(const Duration(milliseconds: 400)),
+      );
+      expect(res.state, VerificationState.holding);
+      expect(res.isVerified, false);
+
+      // 4. Hold 1.5s -> 50% progress
+      res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: 0.92,
+        rightEyeOpenProbability: 0.95,
+        nowOverride: t0.add(const Duration(milliseconds: 1900)),
+      );
+      expect(res.state, VerificationState.holding);
+      expect(res.holdProgress, closeTo(0.5, 0.05));
+
+      // 5. Hold 3.0s -> verified!
+      res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: 0.92,
+        rightEyeOpenProbability: 0.95,
+        nowOverride: t0.add(const Duration(milliseconds: 3500)),
+      );
+      expect(res.state, VerificationState.verified);
+      expect(res.isVerified, true);
+      expect(res.holdProgress, 1.0);
     });
 
-    test('VerificationResult default state and properties', () {
-      const result = VerificationResult(
-        state: VerificationState.holding,
-        messageUrdu: 'تین سیکنڈ رکیں',
-        messageEng: 'Hold for 3 seconds',
-        holdProgress: 0.66,
-        isVerified: false,
-        leftEyeOpen: 0.95,
-        rightEyeOpen: 0.92,
-      );
+    test('Smile challenge resets hold if eyes close or head tilts', () {
+      final service = FaceDetectionService();
+      service.initStateOnly(challenge: FaceChallengeType.smile);
+      final t0 = DateTime(2026, 12, 1, 7, 0, 0);
 
-      expect(result.state, VerificationState.holding);
-      expect(result.holdProgress, 0.66);
-      expect(result.isVerified, false);
-      expect(result.leftEyeOpen, 0.95);
-      expect(result.rightEyeOpen, 0.92);
+      for (int i = 0; i < AppConstants.smileConfirmationFrames; i++) {
+        service.evaluateFaceMetrics(
+          leftEyeOpenProbability: 0.9,
+          rightEyeOpenProbability: 0.9,
+          smilingProbability: 0.85,
+          nowOverride: t0.add(Duration(milliseconds: i * 100)),
+        );
+      }
+      expect(service.isChallengePassed, true);
+
+      // Eyes close -> resets hold
+      var res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: 0.2,
+        rightEyeOpenProbability: 0.2,
+        nowOverride: t0.add(const Duration(milliseconds: 600)),
+      );
+      expect(res.state, VerificationState.eyesClosed);
+      expect(res.holdProgress, 0.0);
+
+      // Head tilted -> align straight
+      res = service.evaluateFaceMetrics(
+        headEulerAngleY: 45,
+        leftEyeOpenProbability: 0.9,
+        rightEyeOpenProbability: 0.9,
+        nowOverride: t0.add(const Duration(milliseconds: 700)),
+      );
+      expect(res.feedback, VerificationFeedback.alignStraight);
+      expect(
+        res.localizedMessage(AppStrings.forLanguage(AppLanguage.urdu)),
+        'اپنا چہرہ سیدھا رکھیں',
+      );
+    });
+
+    test('Null eye probabilities prompt user to improve lighting', () {
+      final service = FaceDetectionService();
+      service.initStateOnly(challenge: FaceChallengeType.blink);
+      final res = service.evaluateFaceMetrics(
+        leftEyeOpenProbability: null,
+        rightEyeOpenProbability: 0.9,
+      );
+      expect(res.feedback, VerificationFeedback.improveLighting);
     });
   });
 
-  group('Step 4 & 5 Widgets Tests', () {
-    testWidgets('FaceGuide renders circle cutout and status labels',
+  group('Bilingual Widget & Full App Switch Tests', () {
+    testWidgets('FaceGuide and VerificationProgress render cleanly in EN & UR',
         (WidgetTester tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: Scaffold(
-            body: FaceGuide(
-              status: FaceGuideStatus.searching,
-              statusUrdu: 'چہرہ دائرے میں لائیں',
-              statusEng: 'Align face in circle',
+            body: Column(
+              children: [
+                FaceGuide(
+                  circleDiameter: 180,
+                  status: FaceGuideStatus.detected,
+                  holdProgress: 0.5,
+                  statusMessage: 'Hold steady for 1.5s',
+                ),
+                VerificationProgress(
+                  currentStage: 3,
+                  holdProgress: 0.5,
+                  activeChallengeLabel: 'Blink Once',
+                  language: AppLanguage.english,
+                ),
+              ],
             ),
           ),
         ),
       );
 
-      expect(find.text('چہرہ دائرے میں لائیں'), findsOneWidget);
-      expect(find.text('Align face in circle'), findsOneWidget);
-    });
+      expect(find.text('Hold steady for 1.5s'), findsOneWidget);
+      expect(find.text('Face Detection'), findsOneWidget);
+      expect(find.text('Eyes & Challenge'), findsOneWidget);
+      expect(find.text('Hold for 3 Seconds'), findsOneWidget);
+      expect(find.text('1.5s remaining'), findsOneWidget);
 
-    testWidgets('VerificationProgress renders 3 stages and challenge badge',
-        (WidgetTester tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: Scaffold(
             body: VerificationProgress(
-              currentStage: 2,
+              currentStage: 3,
               holdProgress: 0.5,
-              activeChallengeLabel: 'ایک بار پلک جھپکائیں / Blink Once',
+              activeChallengeLabel: 'مسکرائیں',
+              language: AppLanguage.urdu,
             ),
           ),
         ),
       );
 
-      // 3 stages
-      expect(find.text('چہرہ تلاش کر رہے ہیں'), findsOneWidget);
-      expect(find.text('آنکھیں کھلی رکھیں'), findsOneWidget);
-      expect(find.text('تین سیکنڈ رکیں'), findsOneWidget);
-
-      // Challenge badge
-      expect(
-          find.text('ایک بار پلک جھپکائیں / Blink Once'), findsOneWidget);
+      expect(find.text('چہرہ تلاش کریں'), findsOneWidget);
+      expect(find.text('آنکھیں اور چیلنج'), findsOneWidget);
+      expect(find.text('3 سیکنڈ تک روکیں'), findsOneWidget);
+      expect(find.text('1.5 سیکنڈ باقی'), findsOneWidget);
     });
-  });
 
-  group('Widget UI Screens Tests', () {
-    testWidgets('Home Screen displays empty state when no alarms are saved',
+    testWidgets(
+        'HomeScreen switches seamlessly between English (LTR) and Urdu (RTL)',
         (WidgetTester tester) async {
       await tester.pumpWidget(const FaceUpAlarmApp());
       await tester.pumpAndSettle();
 
-      // App branding
-      expect(find.text('چہرہ الارم'), findsOneWidget);
+      // English initial state
       expect(find.text('FaceUp Alarm'), findsOneWidget);
+      expect(find.text('No alarms set yet'), findsOneWidget);
+      expect(find.text('Set Alarm'), findsOneWidget);
+      expect(find.text('Your face image is never stored.'), findsOneWidget);
+      expect(
+        Directionality.of(tester.element(find.text('FaceUp Alarm'))),
+        TextDirection.ltr,
+      );
 
-      // Empty state
+      // Tap Urdu toggle button
+      await tester.tap(find.text('اردو'));
+      await tester.pumpAndSettle();
+
+      // Entire app switched to Urdu RTL
+      expect(find.text('چہرہ الارم'), findsOneWidget);
       expect(find.text('ابھی کوئی الارم نہیں لگا'), findsOneWidget);
-      expect(find.text('No alarm is set yet.'), findsOneWidget);
+      expect(find.text('الارم لگائیں'), findsOneWidget);
+      expect(find.text('آپ کی تصویر کہیں محفوظ نہیں ہوتی۔'), findsOneWidget);
+      expect(
+        Directionality.of(tester.element(find.text('چہرہ الارم'))),
+        TextDirection.rtl,
+      );
 
-      // Set Alarm button
-      expect(find.text('الارم لگائیں / Set Alarm'), findsOneWidget);
-
-      // Privacy message
-      expect(find.textContaining('آپ کی تصویر کہیں محفوظ نہیں ہوتی'),
-          findsOneWidget);
+      // Tap EN toggle button back
+      await tester.tap(find.text('EN'));
+      await tester.pumpAndSettle();
+      expect(find.text('FaceUp Alarm'), findsOneWidget);
+      expect(
+        Directionality.of(tester.element(find.text('FaceUp Alarm'))),
+        TextDirection.ltr,
+      );
     });
 
-    testWidgets('SetAlarmScreen renders time, chips, face mode toggle and save',
+    testWidgets('AlarmCard displays localized badges and label in both languages',
         (WidgetTester tester) async {
+      final alarm = AlarmModel.create(
+        hour: 5,
+        minute: 30,
+        repeatDays: [2, 3, 4, 5, 6],
+        label: 'Morning Run',
+        faceMode: true,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AlarmCard(
+              alarm: alarm,
+              language: AppLanguage.english,
+              onToggle: (_) {},
+              onTap: () {},
+              onDelete: () {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('5:30'), findsOneWidget);
+      expect(find.text('AM'), findsOneWidget);
+      expect(find.text('Weekdays'), findsOneWidget);
+      expect(find.text('Face Mode'), findsOneWidget);
+      expect(find.text('Morning Run'), findsOneWidget);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Directionality(
+              textDirection: TextDirection.rtl,
+              child: AlarmCard(
+                alarm: alarm,
+                language: AppLanguage.urdu,
+                onToggle: (_) {},
+                onTap: () {},
+                onDelete: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('5:30'), findsOneWidget);
+      expect(find.text('صبح'), findsOneWidget);
+      expect(find.text('پیر تا جمعہ'), findsOneWidget);
+      expect(find.text('چہرہ موڈ'), findsOneWidget);
+    });
+
+    testWidgets('SetAlarmScreen works completely in English and Urdu',
+        (WidgetTester tester) async {
+      await LanguageService().setLanguage(AppLanguage.english);
       await tester.pumpWidget(
         const MaterialApp(
+          locale: Locale('en'),
+          supportedLocales: [Locale('en'), Locale('ur')],
+          localizationsDelegates: [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
           home: SetAlarmScreen(),
         ),
       );
       await tester.pumpAndSettle();
 
-      // Heading
-      expect(find.text('الارم لگائیں / Set Alarm'), findsOneWidget);
+      expect(find.text('Set Alarm'), findsOneWidget);
+      expect(find.text('Face Verification Mode'), findsOneWidget);
+      expect(find.text('Save Alarm'), findsOneWidget);
+      expect(find.text('Default Alarm'), findsOneWidget);
 
-      // Face mode toggle
-      expect(
-          find.text('چہرہ دکھا کر بند کریں / Face Mode'), findsOneWidget);
+      await LanguageService().setLanguage(AppLanguage.urdu);
+      await tester.pumpWidget(
+        const MaterialApp(
+          locale: Locale('ur'),
+          supportedLocales: [Locale('en'), Locale('ur')],
+          localizationsDelegates: [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: SetAlarmScreen(),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-      // Save button
-      expect(find.text('الارم محفوظ کریں / Save Alarm'), findsOneWidget);
+      expect(find.text('الارم لگائیں'), findsOneWidget);
+      expect(find.text('چہرہ دکھا کر بند کریں'), findsOneWidget);
+      expect(find.text('الارم محفوظ کریں'), findsOneWidget);
+      expect(find.text('ڈیفالٹ الارم'), findsOneWidget);
     });
 
     testWidgets(
-        'AlarmRingingScreen displays face guide, stages and privacy label',
+        'AlarmRingingScreen renders Face Mode & Standard Mode in EN and UR',
         (WidgetTester tester) async {
+      final standardAlarm = AlarmModel.create(
+        hour: 8,
+        minute: 15,
+        faceMode: false,
+        label: 'Tea Break',
+      );
+      await StorageService().saveAlarm(standardAlarm);
+
+      await LanguageService().setLanguage(AppLanguage.urdu);
       await tester.pumpWidget(
-        const MaterialApp(
-          home: AlarmRingingScreen(alarmId: 'test_alarm_1'),
+        MaterialApp(
+          locale: const Locale('ur'),
+          supportedLocales: const [Locale('en'), Locale('ur')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: AlarmRingingScreen(
+            key: const ValueKey('standard_alarm'),
+            alarmId: standardAlarm.id,
+          ),
         ),
       );
       await tester.pump();
 
-      // Headings
-      expect(find.text('اٹھ جائیں! اپنا چہرہ دکھائیں'), findsOneWidget);
-      expect(find.text('Wake up! Show your face.'), findsOneWidget);
+      expect(find.text('الارم بج رہا ہے!'), findsOneWidget);
+      expect(find.text('الارم بند کریں'), findsOneWidget);
+      expect(find.text('چہرہ تلاش کریں'), findsNothing);
 
-      // Verification stages
-      expect(find.text('چہرہ تلاش کر رہے ہیں'), findsOneWidget);
-      expect(find.text('آنکھیں کھلی رکھیں'), findsOneWidget);
-      expect(find.text('تین سیکنڈ رکیں'), findsOneWidget);
+      await LanguageService().setLanguage(AppLanguage.english);
+      await tester.pumpWidget(
+        const MaterialApp(
+          locale: Locale('en'),
+          supportedLocales: [Locale('en'), Locale('ur')],
+          localizationsDelegates: [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: AlarmRingingScreen(
+            key: ValueKey('face_alarm'),
+            alarmId: 'missing_defaults_to_face',
+          ),
+        ),
+      );
+      await tester.pump();
 
-      // Privacy assurance
-      expect(find.textContaining('آپ کی تصویر کہیں محفوظ نہیں ہوتی'),
-          findsOneWidget);
+      expect(find.text('Wake Up! Show Your Face'), findsOneWidget);
+      expect(find.text('Face Detection'), findsOneWidget);
+      expect(find.text('Eyes & Challenge'), findsOneWidget);
+      expect(find.text('Hold for 3 Seconds'), findsOneWidget);
+    });
+
+    testWidgets(
+        'HomeScreen sheets and privacy dialog translate properly in EN & UR',
+        (WidgetTester tester) async {
+      final alarm = AlarmModel.create(
+        hour: 6,
+        minute: 45,
+        repeatDays: [2, 3, 4, 5, 6],
+        label: 'Fajr',
+      );
+      await StorageService().saveAlarm(alarm);
+
+      await tester.pumpWidget(const FaceUpAlarmApp());
+      await tester.pumpAndSettle();
+
+      // Saved alarm visible in English
+      expect(find.text('Saved Alarms'), findsOneWidget);
+      expect(find.text('1 alarm'), findsOneWidget);
+      expect(find.text('Weekdays'), findsOneWidget);
+
+      // Open Wake-Up History sheet in English
+      await tester.tap(find.byIcon(Icons.history_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('Wake-Up History'), findsOneWidget);
+      expect(find.text('No wake-up history yet'), findsOneWidget);
+
+      // Dismiss bottom sheet
+      await tester.tapAt(const Offset(20, 20));
+      await tester.pumpAndSettle();
+
+      // Switch to Urdu
+      await tester.tap(find.text('اردو'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('آپ کے الارم'), findsOneWidget);
+      expect(find.text('1 الارم'), findsOneWidget);
+      expect(find.text('پیر تا جمعہ'), findsOneWidget);
+
+      // Open Wake-Up History sheet in Urdu
+      await tester.tap(find.byIcon(Icons.history_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('جاگنے کا ریکارڈ'), findsOneWidget);
+      expect(find.text('ابھی تک جاگنے کا کوئی ریکارڈ نہیں'), findsOneWidget);
     });
   });
 }

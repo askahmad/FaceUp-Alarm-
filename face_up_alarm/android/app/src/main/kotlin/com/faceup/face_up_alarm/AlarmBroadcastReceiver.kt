@@ -8,11 +8,8 @@ import androidx.core.content.ContextCompat
 /**
  * AlarmBroadcastReceiver
  *
- * Android OS ye receiver tab call karta hai jab AlarmManager ka timer poora hota hai.
- *
- * Is receiver ka kaam:
- * 1. Intent se alarm info nikalna.
- * 2. AlarmForegroundService ko start karna jo ringtone, vibration aur full-screen notification chalayegi.
+ * Triggered by Android AlarmManager when an alarm reaches its scheduled time.
+ * Starts AlarmForegroundService and schedules the next occurrence if repeating.
  */
 class AlarmBroadcastReceiver : BroadcastReceiver() {
 
@@ -30,8 +27,12 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
         } catch (_: Exception) {
-            // Fallback for older devices
-            context.startService(serviceIntent)
+            try {
+                context.startService(serviceIntent)
+            } catch (_: Exception) {}
         }
+
+        // Schedule the next occurrence immediately if this is a repeating alarm
+        AlarmScheduler.rescheduleIfRepeating(context, alarmId)
     }
 }

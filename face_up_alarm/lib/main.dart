@@ -1,24 +1,24 @@
 // lib/main.dart
-// FaceUp Alarm - App Entry Point
-// Ye file sab se pehle chalti hai
+// FaceUp Alarm - App Entry Point with Full Bilingual Locale & RTL/LTR Support
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'l10n/app_strings.dart';
+import 'screens/home_screen.dart';
+import 'services/language_service.dart';
+import 'services/notification_service.dart';
 import 'services/storage_service.dart';
 import 'utils/app_theme.dart';
-import 'screens/home_screen.dart';
 
 void main() async {
-  // Flutter initialize karo
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Sirf portrait mode allow karo (alarm app ke liye better hai)
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
     DeviceOrientation.portraitDown,
   ]);
 
-  // Status bar transparent karo aur dark icons
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
@@ -26,11 +26,10 @@ void main() async {
     ),
   );
 
-  // Storage service initialize karo
-  // Ye pehle karna zaroori hai taake alarms read ho sakein
   await StorageService().init();
+  await LanguageService().init();
+  await NotificationService().init();
 
-  // App chalaao
   runApp(const FaceUpAlarmApp());
 }
 
@@ -39,24 +38,36 @@ class FaceUpAlarmApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      // App ka naam
-      title: 'FaceUp Alarm - چہرہ الارم',
+    final languageService = LanguageService();
 
-      // Debug badge hata do
-      debugShowCheckedModeBanner: false,
+    return AnimatedBuilder(
+      animation: languageService,
+      builder: (context, _) {
+        final lang = languageService.currentLanguage;
+        final strings = AppStrings.forLanguage(lang);
 
-      // App theme
-      theme: AppTheme.lightTheme,
-
-      // Pehla screen - Home
-      home: const HomeScreen(),
-
-      // Urdu text ke liye RTL support
-      // Note: We use mixed RTL/LTR, so we keep it LTR as base
-      // Individual Urdu texts will use TextDirection.rtl where needed
-      builder: (context, child) {
-        return child ?? const SizedBox.shrink();
+        return MaterialApp(
+          title: strings.appTitle,
+          debugShowCheckedModeBanner: false,
+          theme: AppTheme.lightTheme,
+          locale: lang.locale,
+          supportedLocales: const [
+            Locale('en'),
+            Locale('ur'),
+          ],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          builder: (context, child) {
+            return Directionality(
+              textDirection: lang.textDirection,
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
+          home: const HomeScreen(),
+        );
       },
     );
   }

@@ -1,30 +1,32 @@
 // lib/widgets/face_guide.dart
-// FaceUp Alarm - Circular Face Guide Widget
-// User ko clear circular cutout dikhata hai jahan chehra rakhna hai
+// FaceUp Alarm - Circular Face Guide with Smooth Hold Arc & Status Pill
 
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../utils/app_theme.dart';
 
 enum FaceGuideStatus {
-  searching, // Blue pulse - searching for face
-  detected, // Green border - face found
-  error, // Red border - face out of frame / eyes closed
-  success, // Solid green - 3-second hold complete
+  searching,
+  detected,
+  error,
+  success,
 }
 
 class FaceGuide extends StatelessWidget {
   final double circleDiameter;
   final FaceGuideStatus status;
-  final String statusUrdu;
-  final String statusEng;
-  final Widget? child; // Camera preview ya placeholder
+  final double holdProgress; // 0.0 to 1.0
+  final String statusMessage;
+  final String? secondaryMessage;
+  final Widget? child;
 
   const FaceGuide({
     super.key,
-    this.circleDiameter = 270.0,
+    this.circleDiameter = 246.0,
     this.status = FaceGuideStatus.searching,
-    this.statusUrdu = 'چہرہ دائرے میں لائیں',
-    this.statusEng = 'Align your face in circle',
+    this.holdProgress = 0.0,
+    this.statusMessage = '',
+    this.secondaryMessage,
     this.child,
   });
 
@@ -43,83 +45,157 @@ class FaceGuide extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final outerSize = circleDiameter + 18;
+
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Circular Face Guide Container
-          Container(
-            width: circleDiameter,
-            height: circleDiameter,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(
-                color: _borderColor,
-                width: 4.0,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: _borderColor.withValues(alpha: 0.3),
-                  blurRadius: 16,
-                  spreadRadius: 2,
+          SizedBox(
+            width: outerSize,
+            height: outerSize,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                // Circular 3s Hold Sweep Ring
+                CustomPaint(
+                  size: Size(outerSize, outerSize),
+                  painter: _HoldRingPainter(
+                    progress: holdProgress.clamp(0.0, 1.0),
+                    trackColor: _borderColor.withValues(alpha: 0.2),
+                    progressColor: AppTheme.accentGreen,
+                  ),
+                ),
+                // Inner Circular Camera Preview
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  width: circleDiameter,
+                  height: circleDiameter,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: _borderColor,
+                      width: 3.5,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: _borderColor.withValues(alpha: 0.26),
+                        blurRadius: 18,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: ClipOval(
+                    child: child ??
+                        Container(
+                          color: const Color(0xFF0F172A),
+                          child: const Center(
+                            child: Icon(
+                              Icons.face_rounded,
+                              size: 88,
+                              color: Colors.white70,
+                            ),
+                          ),
+                        ),
+                  ),
                 ),
               ],
             ),
-            child: ClipOval(
-              child: child ??
-                  Container(
-                    color: Colors.black12,
-                    child: const Center(
-                      child: Icon(
-                        Icons.face_rounded,
-                        size: 90,
-                        color: Colors.white70,
-                      ),
-                    ),
-                  ),
-            ),
           ),
-
-          const SizedBox(height: AppTheme.spacingM),
-
-          // Status Badge beneath face guide
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          const SizedBox(height: 14),
+          // Status Pill
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
             decoration: BoxDecoration(
               color: AppTheme.surface,
               borderRadius: BorderRadius.circular(AppTheme.radiusCircle),
               boxShadow: AppTheme.cardShadow,
               border: Border.all(
-                color: _borderColor.withValues(alpha: 0.5),
+                color: _borderColor.withValues(alpha: 0.55),
                 width: 1.5,
               ),
             ),
             child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  statusUrdu,
+                  statusMessage,
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
                     color: _borderColor == AppTheme.faceGuideInactive
                         ? AppTheme.primaryBlueDark
                         : _borderColor,
                   ),
                 ),
-                Text(
-                  statusEng,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: AppTheme.textSecondary,
+                if (secondaryMessage != null &&
+                    secondaryMessage!.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    secondaryMessage!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.textSecondary,
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
         ],
       ),
     );
+  }
+}
+
+class _HoldRingPainter extends CustomPainter {
+  final double progress;
+  final Color trackColor;
+  final Color progressColor;
+
+  const _HoldRingPainter({
+    required this.progress,
+    required this.trackColor,
+    required this.progressColor,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const strokeWidth = 5.0;
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = (size.width - strokeWidth) / 2;
+
+    final trackPaint = Paint()
+      ..color = trackColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+
+    canvas.drawCircle(center, radius, trackPaint);
+
+    if (progress > 0) {
+      final progressPaint = Paint()
+        ..color = progressColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: radius),
+        -math.pi / 2,
+        2 * math.pi * progress,
+        false,
+        progressPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _HoldRingPainter oldDelegate) {
+    return oldDelegate.progress != progress ||
+        oldDelegate.trackColor != trackColor ||
+        oldDelegate.progressColor != progressColor;
   }
 }

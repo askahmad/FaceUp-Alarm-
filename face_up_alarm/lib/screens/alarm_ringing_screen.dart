@@ -1,17 +1,17 @@
 // lib/screens/alarm_ringing_screen.dart
-// FaceUp Alarm - Alarm Ringing Screen (SCREEN 3)
-// Step 5: Real-time on-device Google ML Kit Face Detection, Eye Check,
-// Interactive Challenge (Smile/Blink), and 3-Second Hold Verification
+// FaceUp Alarm - Alarm Ringing & Live Face Verification Screen
 
 import 'dart:async';
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'dart:io';
 import 'package:camera/camera.dart';
-import '../services/alarm_service.dart';
-import '../services/storage_service.dart';
-import '../services/face_detection_service.dart';
+import 'package:flutter/material.dart';
+import '../l10n/app_strings.dart';
 import '../models/alarm_model.dart';
 import '../models/wake_history_model.dart';
+import '../services/alarm_service.dart';
+import '../services/face_detection_service.dart';
+import '../services/language_service.dart';
+import '../services/storage_service.dart';
 import '../utils/app_theme.dart';
 import '../utils/date_time_utils.dart';
 import '../widgets/face_guide.dart';
@@ -19,10 +19,12 @@ import '../widgets/verification_progress.dart';
 
 class AlarmRingingScreen extends StatefulWidget {
   final String alarmId;
+  final bool isPreview;
 
   const AlarmRingingScreen({
     super.key,
     required this.alarmId,
+    this.isPreview = false,
   });
 
   @override
@@ -34,12 +36,14 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
   final AlarmService _alarmService = AlarmService();
   final StorageService _storage = StorageService();
   final FaceDetectionService _faceService = FaceDetectionService();
+  final LanguageService _languageService = LanguageService();
 
   late AnimationController _pulseController;
   late Animation<double> _pulseAnimation;
 
   AlarmModel? _alarm;
   bool _isSuccess = false;
+  bool _isDismissing = false;
   String _successTime = '';
 
   // Camera state
@@ -47,62 +51,80 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
   CameraDescription? _cameraDescription;
   bool _isCameraInitialized = false;
   bool _isStreaming = false;
-  String? _cameraErrorMessage;
+  String? _cameraErrorType; // 'none', 'no_camera', 'permission'
 
-  // Face Verification State
+  // Verification State
   FaceGuideStatus _guideStatus = FaceGuideStatus.searching;
-  String _guideStatusUrdu = 'چہرہ دائرے میں لائیں';
-  String _guideStatusEng = 'Align your face inside circle';
+  VerificationFeedback _feedback = VerificationFeedback.searching;
+  double _remainingSeconds = 3.0;
   int _currentStage = 1;
   double _holdProgress = 0.0;
-  String _activeChallenge = 'ایک بار پلک جھپکائیں / Blink Once';
 
-  // Emergency safety override (after 60 seconds in case of hardware glitch)
+  // Emergency safety unlock after 60s
   bool _showEmergencyDismiss = false;
   Timer? _emergencyTimer;
 
   @override
   void initState() {
     super.initState();
-    _alarm = _storage.getAlarmById(widget.alarmId);
+    _alarm = widget.isPreview ? null : _storage.getAlarmById(widget.alarmId);
 
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1200),
     )..repeat(reverse: true);
 
-    _pulseAnimation = Tween<double>(begin: 0.96, end: 1.04).animate(
+    _pulseAnimation = Tween<double>(begin: 0.97, end: 1.03).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
 
-    // Initialize Face Detection Service
-    _faceService.init();
-    _activeChallenge =
-        '${_faceService.activeChallengeUrdu} / ${_faceService.activeChallengeEng}';
+    final challengePref = FaceDetectionService.challengeFromPreference(
+      _alarm?.challengePreference,
+    );
+    _faceService.init(challenge: challengePref);
 
-    // Face Mode ON hone par front camera shuru karo
-    if (_alarm?.faceMode ?? true) {
+    final isFaceMode = widget.isPreview || (_alarm?.faceMode ?? true);
+    if (isFaceMode) {
       _initFrontCamera();
+      if (!widget.isPreview) {
+        _emergencyTimer = Timer(const Duration(seconds: 60), () {
+          if (mounted) {
+            setState(() => _showEmergencyDismiss = true);
+          }
+        });
+      }
+    }
+  }
 
-      // Emergency dismiss timer (60 seconds)
-      _emergencyTimer = Timer(const Duration(seconds: 60), () {
-        if (mounted) {
-          setState(() {
-            _showEmergencyDismiss = true;
-          });
-        }
-      });
+  @override
+  void didUpdateWidget(covariant AlarmRingingScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.alarmId != widget.alarmId ||
+        oldWidget.isPreview != widget.isPreview) {
+      _alarm = widget.isPreview ? null : _storage.getAlarmById(widget.alarmId);
+      final isFaceMode = widget.isPreview || (_alarm?.faceMode ?? true);
+      if (isFaceMode && _cameraController == null && _cameraErrorType == null) {
+        _initFrontCamera();
+      }
     }
   }
 
   Future<void> _initFrontCamera() async {
     try {
+      if (!widget.isPreview) {
+        final hasPerm = await _alarmService.hasCameraPermission();
+        if (!hasPerm) {
+          await _alarmService.requestCameraPermission();
+        }
+      } else {
+        await _alarmService.requestCameraPermission();
+      }
+
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
         if (mounted) {
           setState(() {
-            _cameraErrorMessage =
-                'کوئی کیمرہ نہیں ملا / No camera available on device';
+            _cameraErrorType = 'no_camera';
             _guideStatus = FaceGuideStatus.error;
             _showEmergencyDismiss = true;
           });
@@ -110,7 +132,6 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
         return;
       }
 
-      // Front camera dhundho
       final frontCamera = cameras.firstWhere(
         (c) => c.lensDirection == CameraLensDirection.front,
         orElse: () => cameras.first,
@@ -120,8 +141,10 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
       final controller = CameraController(
         frontCamera,
         ResolutionPreset.medium,
-        enableAudio: false, // Privacy: Audio record nahi karni
-        imageFormatGroup: ImageFormatGroup.yuv420,
+        enableAudio: false,
+        imageFormatGroup: Platform.isAndroid
+            ? ImageFormatGroup.nv21
+            : ImageFormatGroup.bgra8888,
       );
 
       _cameraController = controller;
@@ -130,21 +153,18 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
       if (mounted) {
         setState(() {
           _isCameraInitialized = true;
-          _cameraErrorMessage = null;
+          _cameraErrorType = null;
           _guideStatus = FaceGuideStatus.searching;
         });
-
-        // Start processing camera frames for ML Kit face detection
         _startFaceDetectionStream(controller);
+      } else {
+        await controller.dispose();
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(() {
-          _cameraErrorMessage =
-              'کیمرہ پرمیشن درکار ہے / Camera permission required';
+          _cameraErrorType = 'permission';
           _guideStatus = FaceGuideStatus.error;
-          _guideStatusUrdu = 'کیمرہ شروع نہیں ہو سکا';
-          _guideStatusEng = 'Camera failed to start';
           _showEmergencyDismiss = true;
         });
       }
@@ -157,21 +177,20 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
 
     try {
       await controller.startImageStream((CameraImage cameraImage) async {
-        if (!_isStreaming || !mounted || _isSuccess) return;
+        if (!_isStreaming || !mounted || _isSuccess || _isDismissing) return;
 
-        // Process frame with ML Kit
         final result = await _faceService.processCameraImage(
           cameraImage: cameraImage,
           cameraDescription: _cameraDescription!,
-          deviceOrientation: DeviceOrientation.portraitUp,
+          deviceOrientation: controller.value.deviceOrientation,
         );
 
-        if (!mounted || _isSuccess) return;
+        if (!mounted || _isSuccess || _isDismissing) return;
 
         setState(() {
-          _guideStatusUrdu = result.messageUrdu;
-          _guideStatusEng = result.messageEng;
+          _feedback = result.feedback;
           _holdProgress = result.holdProgress;
+          _remainingSeconds = result.remainingSeconds;
 
           switch (result.state) {
             case VerificationState.searchingFace:
@@ -197,7 +216,6 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
           }
         });
 
-        // Agar 3 seconds continuous verification pass ho gayi!
         if (result.isVerified) {
           _isStreaming = false;
           try {
@@ -215,61 +233,92 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
     _emergencyTimer?.cancel();
     _isStreaming = false;
 
-    try {
-      if (_cameraController?.value.isStreamingImages == true) {
-        _cameraController?.stopImageStream();
-      }
-    } catch (_) {}
+    final controller = _cameraController;
+    _cameraController = null;
+    if (controller != null) {
+      try {
+        if (controller.value.isStreamingImages) {
+          controller.stopImageStream();
+        }
+      } catch (_) {}
+      controller.dispose();
+    }
 
-    _cameraController?.dispose();
     _faceService.dispose();
     super.dispose();
   }
 
-  void _dismissAlarm() async {
-    // 1. Stop native ringing and vibration
-    await _alarmService.stopAlarm();
-
-    // 2. Stop camera stream and dispose
+  Future<void> _dismissAlarm() async {
+    if (_isDismissing) return;
+    _isDismissing = true;
     _isStreaming = false;
-    try {
-      if (_cameraController?.value.isStreamingImages == true) {
-        await _cameraController?.stopImageStream();
-      }
-    } catch (_) {}
-    await _cameraController?.dispose();
-    _cameraController = null;
 
-    // 3. Dispose face detector
-    _faceService.dispose();
-
-    // 4. Record wake history
-    final now = DateTime.now();
-    final history = WakeHistoryModel(
-      alarmId: widget.alarmId,
-      wakeTime: now.millisecondsSinceEpoch,
-      scheduledTime: _alarm != null
-          ? DateTime(
-              now.year,
-              now.month,
-              now.day,
-              _alarm!.hour,
-              _alarm!.minute,
-            ).millisecondsSinceEpoch
-          : now.millisecondsSinceEpoch,
-    );
-    await _storage.saveWakeHistory(history);
-
-    // 5. Show success state
+    final controllerToDispose = _cameraController;
     if (mounted) {
       setState(() {
+        _isCameraInitialized = false;
+        _cameraController = null;
+      });
+    } else {
+      _cameraController = null;
+    }
+
+    if (controllerToDispose != null) {
+      try {
+        if (controllerToDispose.value.isStreamingImages) {
+          await controllerToDispose.stopImageStream();
+        }
+      } catch (_) {}
+      try {
+        await controllerToDispose.dispose();
+      } catch (_) {}
+    }
+
+    await _faceService.dispose();
+
+    final now = DateTime.now();
+
+    if (!widget.isPreview) {
+      await _alarmService.stopAlarm();
+      await _alarmService.handleAlarmDismissed(widget.alarmId);
+
+      int scheduledMs = now.millisecondsSinceEpoch;
+      if (_alarm != null) {
+        var scheduled = DateTime(
+          now.year,
+          now.month,
+          now.day,
+          _alarm!.hour,
+          _alarm!.minute,
+        );
+        // Handle midnight crossover (e.g. 11:59 PM alarm dismissed at 12:02 AM)
+        if (scheduled.difference(now).inHours > 12) {
+          scheduled = scheduled.subtract(const Duration(days: 1));
+        }
+        scheduledMs = scheduled.millisecondsSinceEpoch;
+      }
+
+      await _storage.saveWakeHistory(
+        WakeHistoryModel(
+          alarmId: widget.alarmId,
+          wakeTime: now.millisecondsSinceEpoch,
+          scheduledTime: scheduledMs,
+        ),
+      );
+    }
+
+    if (mounted) {
+      final lang = _languageService.currentLanguage;
+      setState(() {
         _isSuccess = true;
-        _successTime =
-            DateTimeUtils.formatTime12Hour(now.hour, now.minute);
+        _successTime = DateTimeUtils.formatTime12Hour(
+          now.hour,
+          now.minute,
+          language: lang,
+        );
       });
 
-      // 2.5 seconds success screen then return to Home
-      Future.delayed(const Duration(milliseconds: 2500), () {
+      Future.delayed(const Duration(milliseconds: 2200), () {
         if (mounted) {
           Navigator.pop(context, true);
         }
@@ -277,167 +326,262 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
     }
   }
 
+  String _localizedLiveStatus(AppStrings s) {
+    if (_cameraErrorType == 'no_camera') return s.noCameraError;
+    if (_cameraErrorType == 'permission') return s.cameraFailedShort;
+
+    final result = VerificationResult(
+      state: VerificationState.searchingFace,
+      feedback: _feedback,
+      messageUrdu: '',
+      messageEng: '',
+      holdProgress: _holdProgress,
+      remainingSeconds: _remainingSeconds,
+    );
+    return result.localizedMessage(s);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
-    final timeStr = _alarm != null
-        ? DateTimeUtils.formatTime12Hour(_alarm!.hour, _alarm!.minute)
-        : DateTimeUtils.formatTime12Hour(now.hour, now.minute);
+    return AnimatedBuilder(
+      animation: _languageService,
+      builder: (context, _) {
+        final lang = _languageService.currentLanguage;
+        final s = AppStrings.forLanguage(lang);
+        final now = DateTime.now();
 
-    return PopScope(
-      canPop: false, // Step 6: Block back button while alarm is ringing!
-      onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'الارم بند کرنے کے لیے چہرہ دکھائیں! / Show your face to stop alarm!',
-                textAlign: TextAlign.center,
-              ),
-              duration: Duration(seconds: 2),
-              backgroundColor: AppTheme.errorRed,
+        final displayHour = _alarm?.hour ?? now.hour;
+        final displayMinute = _alarm?.minute ?? now.minute;
+        final timeDigits = DateTimeUtils.formatTimeDigits12Hour(
+          displayHour,
+          displayMinute,
+        );
+        final timePeriod = DateTimeUtils.getPeriodLabel(
+          displayHour,
+          language: lang,
+        );
+
+        final canPop = widget.isPreview || _isSuccess || !(_alarm?.faceMode ?? true);
+
+        return PopScope(
+          canPop: canPop,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    s.backBlockedWarning,
+                    textAlign: TextAlign.center,
+                  ),
+                  duration: const Duration(seconds: 2),
+                  backgroundColor: AppTheme.errorRed,
+                ),
+              );
+            }
+          },
+          child: Scaffold(
+            backgroundColor:
+                _isSuccess ? AppTheme.accentGreen : AppTheme.background,
+            body: SafeArea(
+              child: _isSuccess
+                  ? _buildSuccessView(s)
+                  : _buildRingingView(
+                      s: s,
+                      lang: lang,
+                      timeDigits: timeDigits,
+                      timePeriod: timePeriod,
+                    ),
             ),
-          );
-        }
-      },
-      child: Scaffold(
-        backgroundColor:
-            _isSuccess ? AppTheme.accentGreen : AppTheme.background,
-        body: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AppTheme.spacingL,
-              vertical: AppTheme.spacingM,
-            ),
-            child: _isSuccess ? _buildSuccessView() : _buildRingingView(timeStr),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
-  Widget _buildRingingView(String timeStr) {
-    final bool isFaceMode = _alarm?.faceMode ?? true;
+  Widget _buildRingingView({
+    required AppStrings s,
+    required AppLanguage lang,
+    required String timeDigits,
+    required String timePeriod,
+  }) {
+    final bool isFaceMode = widget.isPreview || (_alarm?.faceMode ?? true);
+    final activeChallengeLabel = _faceService.localizedChallengeLabel(s);
 
     return SingleChildScrollView(
       physics: const BouncingScrollPhysics(),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppTheme.spacingL,
+        vertical: AppTheme.spacingM,
+      ),
       child: Column(
         children: [
-          // Top section: Urdu & English Heading
-          Column(
+          if (widget.isPreview)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primaryBlueLight,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusCircle),
+                  ),
+                  child: Text(
+                    s.previewModeBadge,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.primaryBlueDark,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () => Navigator.pop(context, false),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  label: Text(s.closePreviewButton),
+                ),
+              ],
+            ),
+
+          const SizedBox(height: 6),
+          Text(
+            isFaceMode ? s.ringingHeadline : s.ringingHeadlineStandard,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 24,
+              fontWeight: FontWeight.w800,
+              color: AppTheme.textPrimary,
+            ),
+          ),
+          if (_alarm != null && _alarm!.label.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              _alarm!.label,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.primaryBlue,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+
+          // Ringing Time Pill
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
             children: [
-              const SizedBox(height: AppTheme.spacingS),
-              const Text(
-                'اٹھ جائیں! اپنا چہرہ دکھائیں',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                  color: AppTheme.textPrimary,
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: Text(
+                  timeDigits,
+                  style: AppTheme.clockStyle.copyWith(
+                    fontSize: 44,
+                    color: AppTheme.primaryBlueDark,
+                  ),
                 ),
               ),
-              const SizedBox(height: 4),
-              const Text(
-                'Wake up! Show your face.',
-                style: TextStyle(
-                  fontSize: 15,
-                  color: AppTheme.textSecondary,
-                  letterSpacing: 0.5,
-                ),
-              ),
-              const SizedBox(height: AppTheme.spacingS),
-              // Current ringing time
+              const SizedBox(width: 6),
               Text(
-                timeStr,
-                style: AppTheme.clockStyle.copyWith(
-                  fontSize: 44,
-                  fontWeight: FontWeight.bold,
-                  color: AppTheme.primaryBlueDark,
+                timePeriod,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.primaryBlue,
                 ),
               ),
             ],
           ),
 
-          const SizedBox(height: AppTheme.spacingM),
+          const SizedBox(height: 18),
 
-          // Center section: Front Camera Live Preview with FaceGuide
+          // Center Section: Face Verification Camera or Standard Alarm Badge
           if (isFaceMode) ...[
             ScaleTransition(
               scale: _pulseAnimation,
               child: FaceGuide(
-                circleDiameter: 250,
+                circleDiameter: 244,
                 status: _guideStatus,
-                statusUrdu: _guideStatusUrdu,
-                statusEng: _guideStatusEng,
+                holdProgress: _holdProgress,
+                statusMessage: _localizedLiveStatus(s),
+                secondaryMessage: _currentStage == 2 ? activeChallengeLabel : null,
                 child: _isCameraInitialized && _cameraController != null
-                    ? AspectRatio(
-                        aspectRatio: 1,
+                    ? SizedBox(
+                        width: 244,
+                        height: 244,
                         child: FittedBox(
                           fit: BoxFit.cover,
                           child: SizedBox(
-                            width:
-                                _cameraController!.value.previewSize?.height ??
-                                    1,
-                            height:
-                                _cameraController!.value.previewSize?.width ??
-                                    1,
+                            width: _cameraController!
+                                    .value.previewSize?.height ??
+                                1,
+                            height: _cameraController!
+                                    .value.previewSize?.width ??
+                                1,
                             child: CameraPreview(_cameraController!),
                           ),
                         ),
                       )
                     : Container(
-                        color: Colors.black12,
+                        color: const Color(0xFF0F172A),
                         child: Center(
-                          child: _cameraErrorMessage != null
+                          child: _cameraErrorType != null
                               ? Padding(
-                                  padding: const EdgeInsets.all(16.0),
+                                  padding: const EdgeInsets.all(18),
                                   child: Column(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       const Icon(
                                         Icons.videocam_off_rounded,
-                                        size: 48,
+                                        size: 44,
                                         color: AppTheme.errorRed,
                                       ),
                                       const SizedBox(height: 8),
                                       Text(
-                                        _cameraErrorMessage!,
+                                        _cameraErrorType == 'no_camera'
+                                            ? s.noCameraError
+                                            : s.cameraPermissionError,
                                         textAlign: TextAlign.center,
                                         style: const TextStyle(
                                           fontSize: 12,
-                                          color: AppTheme.errorRed,
-                                          fontWeight: FontWeight.bold,
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w600,
                                         ),
                                       ),
-                                      const SizedBox(height: 8),
+                                      const SizedBox(height: 10),
                                       ElevatedButton(
                                         onPressed: _initFrontCamera,
                                         style: ElevatedButton.styleFrom(
-                                          backgroundColor:
-                                              AppTheme.primaryBlue,
                                           padding: const EdgeInsets.symmetric(
-                                            horizontal: 16,
+                                            horizontal: 14,
                                             vertical: 8,
                                           ),
+                                          minimumSize: Size.zero,
                                         ),
-                                        child: const Text('دوبارہ کوشش کریں / Retry'),
+                                        child: Text(s.retryButton),
                                       ),
                                     ],
                                   ),
                                 )
-                              : const Column(
+                              : Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    CircularProgressIndicator(
-                                      color: AppTheme.primaryBlue,
+                                    const CircularProgressIndicator(
+                                      color: Colors.white,
                                     ),
-                                    SizedBox(height: 12),
-                                    Text(
-                                      'کیمرہ شروع ہو رہا ہے...\nStarting front camera...',
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: AppTheme.textSecondary,
+                                    const SizedBox(height: 12),
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                      ),
+                                      child: Text(
+                                        s.cameraStarting,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.white70,
+                                        ),
                                       ),
                                     ),
                                   ],
@@ -446,61 +590,73 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
                       ),
               ),
             ),
+            const SizedBox(height: 18),
+            VerificationProgress(
+              currentStage: _currentStage,
+              holdProgress: _holdProgress,
+              activeChallengeLabel: activeChallengeLabel,
+              language: lang,
+            ),
           ] else ...[
-            // Standard alarm placeholder if Face Mode is OFF
-            Container(
-              width: 140,
-              height: 140,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: AppTheme.primaryBlueLight.withValues(alpha: 0.4),
-                border: Border.all(
-                  color: AppTheme.primaryBlue,
-                  width: 3,
+            // Standard Alarm Visual
+            const SizedBox(height: 18),
+            ScaleTransition(
+              scale: _pulseAnimation,
+              child: Container(
+                width: 160,
+                height: 160,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: AppTheme.heroGradient,
+                  boxShadow: AppTheme.buttonShadow,
+                ),
+                child: const Icon(
+                  Icons.notifications_active_rounded,
+                  size: 76,
+                  color: Colors.white,
                 ),
               ),
-              child: const Center(
-                child: Icon(
-                  Icons.alarm_on_rounded,
-                  size: 70,
-                  color: AppTheme.primaryBlue,
+            ),
+            const SizedBox(height: 20),
+            Container(
+              padding: const EdgeInsets.all(AppTheme.spacingM),
+              decoration: BoxDecoration(
+                color: AppTheme.surface,
+                borderRadius: BorderRadius.circular(AppTheme.radiusL),
+                boxShadow: AppTheme.cardShadow,
+              ),
+              child: Text(
+                s.standardRingingNote,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: AppTheme.textSecondary,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
             ),
           ],
 
-          const SizedBox(height: AppTheme.spacingM),
-
-          // 3-Stage Verification Progress UI
-          VerificationProgress(
-            currentStage: _currentStage,
-            holdProgress: _holdProgress,
-            activeChallengeLabel: _activeChallenge,
-          ),
-
           const SizedBox(height: AppTheme.spacingL),
 
-          // Action Button:
-          // In Face Mode: Alarm only stops via face verification (or emergency button after 60s)
-          // In Standard Mode: Normal Stop Alarm button
-          if (!isFaceMode || _showEmergencyDismiss) ...[
+          if (!isFaceMode || (_showEmergencyDismiss && !widget.isPreview)) ...[
             SizedBox(
               width: double.infinity,
               child: ElevatedButton.icon(
                 onPressed: _dismissAlarm,
-                icon: const Icon(Icons.stop_circle_rounded, size: 28),
+                icon: const Icon(Icons.stop_circle_rounded, size: 26),
                 label: Text(
                   _showEmergencyDismiss && isFaceMode
-                      ? 'ایمرجنسی الارم بند کریں / Emergency Stop'
-                      : 'الارم بند کریں / Stop Alarm',
+                      ? s.emergencyStopButton
+                      : s.stopAlarmButton,
                   style: const TextStyle(
                     fontSize: 16,
-                    fontWeight: FontWeight.bold,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.errorRed,
-                  padding: const EdgeInsets.symmetric(vertical: 18),
+                  padding: const EdgeInsets.symmetric(vertical: 17),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(AppTheme.radiusXL),
                   ),
@@ -510,15 +666,29 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
             const SizedBox(height: AppTheme.spacingM),
           ],
 
-          // Privacy Assurance Note
-          const Text(
-            'آپ کی تصویر کہیں محفوظ نہیں ہوتی\nLive face detection is 100% on-device and private.',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 11,
-              color: AppTheme.textSecondary,
+          if (isFaceMode)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(
+                  Icons.shield_outlined,
+                  size: 14,
+                  color: AppTheme.accentGreenDark,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    s.privacyShort,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.textSecondary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ),
 
           const SizedBox(height: AppTheme.spacingS),
         ],
@@ -526,8 +696,11 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
     );
   }
 
-  Widget _buildSuccessView() {
-    return Center(
+  Widget _buildSuccessView(AppStrings s) {
+    return Container(
+      width: double.infinity,
+      decoration: const BoxDecoration(gradient: AppTheme.successGradient),
+      padding: const EdgeInsets.all(AppTheme.spacingL),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -539,25 +712,29 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen>
             ),
             child: const Icon(
               Icons.check_rounded,
-              color: AppTheme.accentGreen,
+              color: AppTheme.accentGreenDark,
               size: 72,
             ),
           ),
           const SizedBox(height: AppTheme.spacingL),
-          const Text(
-            'شاباش! آپ اٹھ گئے',
-            style: TextStyle(
-              fontSize: 32,
-              fontWeight: FontWeight.bold,
+          Text(
+            widget.isPreview ? s.successPreviewHeadline : s.successHeadline,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 30,
+              fontWeight: FontWeight.w800,
               color: Colors.white,
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           Text(
-            'آج آپ $_successTime پر اٹھے',
+            widget.isPreview
+                ? s.successPreviewSubtitle
+                : s.successTimeSubtitle(_successTime),
+            textAlign: TextAlign.center,
             style: const TextStyle(
-              fontSize: 20,
-              color: Colors.white70,
+              fontSize: 18,
+              color: Colors.white,
               fontWeight: FontWeight.w500,
             ),
           ),
